@@ -3,9 +3,13 @@
   "name": "Hidroelectrica România (iHidro)",
   "documentation": "https://github.com/Liionboy/ha-hidroelectrica",
   "homeassistant": "2024.1.0",
-  "requirements": ["aiohttp"],
-  "codeowners": ["@Liionboy"],
+  "requirements": [
+    "aiohttp"
+  ],
+  "codeowners": [
+    "@Liionboy"
+  ],
   "config_flow": true,
   "iot_class": "cloud_polling",
-  "version": "1.9.2"
+  "version": "1.9.3"
 }
