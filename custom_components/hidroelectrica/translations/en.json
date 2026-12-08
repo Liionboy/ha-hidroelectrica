@@ -8,15 +8,31 @@
         },
         "description": "Enter your iHidro.ro credentials to monitor your consumption and bills.",
         "title": "Hidroelectrica Authentication"
+      },
+      "accounts": {
+        "title": "Select consumption locations",
+        "data": {
+          "selected_accounts": "Consumption locations"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect your iHidro account",
+        "description": "Enter your iHidro password again.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
       "invalid_auth": "Authentication failed. Check your email or password.",
       "cannot_connect": "Connection error to Hidroelectrica servers.",
-      "unknown": "An unexpected error occurred."
+      "unknown": "An unexpected error occurred.",
+      "select_accounts": "Select at least one consumption location.",
+      "no_accounts": "No consumption locations are available."
     },
     "abort": {
-      "already_configured": "Account is already configured."
+      "already_configured": "Account is already configured.",
+      "reauth_successful": "Your iHidro account was reconnected."
     }
   },
   "entity": {
@@ -36,6 +52,25 @@
       "monthly_usage": {
         "name": "Estimated Monthly Usage"
       }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure consumption locations",
+        "data": {
+          "selected_accounts": "Consumption locations",
+          "update_interval": "Refresh interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "select_accounts": "Select at least one consumption location."
+    },
+    "abort": {
+      "no_accounts": "No consumption locations are available.",
+      "invalid_auth": "Authentication failed. Check your email or password.",
+      "cannot_connect": "Connection error to Hidroelectrica servers."
     }
   }
 }

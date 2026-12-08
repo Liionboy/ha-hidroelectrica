@@ -14,18 +14,16 @@ import json
 import logging
 import time
 from datetime import datetime
-from typing import Any
 
 from .const import (
     API_BASE,
+    API_TIMEOUT,
     DEFAULT_LANGUAGE,
     ENDPOINT_GET_BILL,
     ENDPOINT_GET_BILLING_HISTORY,
     ENDPOINT_GET_ID,
-    ENDPOINT_GET_MASTER_DATA_STATUS,
     ENDPOINT_GET_METER_COUNTER_SERIES,
     ENDPOINT_GET_METER_READ_HISTORY,
-    ENDPOINT_GET_METER_VALUE,
     ENDPOINT_GET_MULTI_METER,
     ENDPOINT_GET_PODS,
     ENDPOINT_GET_PREVIOUS_METER_READ,
@@ -33,7 +31,6 @@ from .const import (
     ENDPOINT_GET_USER_SETTING,
     ENDPOINT_GET_WINDOW_DATES,
     ENDPOINT_GET_WINDOW_DATES_ENC,
-    ENDPOINT_SUBMIT_SELF_METER_READ,
     ENDPOINT_VALIDATE_LOGIN,
     POST_AUTH_HEADERS,
     PRE_AUTH_HEADERS,
@@ -66,88 +63,71 @@ class HidroelectricaApiClient:
         self._token_id: str | None = None
         self._user_id: str | None = None
         self._session_token: str | None = None
-        self._token_obtained_at: float = 0.0
 
         # Lock pentru a preveni login-uri concurente
         self._auth_lock = asyncio.Lock()
         self._token_generation: int = 0
+        self._request_slots = asyncio.Semaphore(3)
+        self._auth_rejected = False
+        self._retry_after = 0.0
 
-    @property
-    def has_token(self) -> bool:
-        """Verifică dacă există un session token setat."""
-        return self._session_token is not None
-
-    @property
-    def token_generation(self) -> int:
-        """Generația curentă a token-ului."""
-        return self._token_generation
-
-    @property
-    def user_id(self) -> str | None:
-        """Returnează UserID-ul obținut la autentificare."""
-        return self._user_id
-
-    def export_token_data(self) -> dict | None:
-        """Exportă datele de autentificare pentru persistență."""
-        if self._session_token is None:
-            return None
-        return {
-            "key": self._key,
-            "token_id": self._token_id,
-            "user_id": self._user_id,
-            "session_token": self._session_token,
-        }
-
-    def inject_token(self, token_data: dict) -> None:
-        """Injectează un token existent."""
-        self._key = token_data.get("key")
-        self._token_id = token_data.get("token_id")
-        self._user_id = token_data.get("user_id")
-        self._session_token = token_data.get("session_token")
-        self._token_obtained_at = time.monotonic()
-        self._token_generation += 1
-        _LOGGER.debug("Token injectat (user_id=%s, gen=%s).", self._user_id, self._token_generation)
-
-    def invalidate_session(self) -> None:
-        """Invalidează sesiunea curentă."""
-        self._session_token = None
-        self._token_obtained_at = 0.0
-
-    async def _run_curl(self, method: str, url: str, headers: dict, data: dict | None = None) -> dict:
-        """Run curl command and return JSON response. Using curl to bypass JA3/TLS fingerprinting blocks."""
-        header_args = []
-        for k, v in headers.items():
-            header_args.extend(["-H", f"{k}: {v}"])
-
-        cmd = ["curl", "-v", "-X", method, url, "-k", "--silent"]
-        cmd.extend(header_args)
-
+    async def _run_curl(
+        self, method: str, url: str, headers: dict, data: dict | None = None
+    ) -> dict:
+        """Keep the existing transport, with TLS verification and private stdin."""
+        # JSON quoting escapes backslashes, quotes and line breaks in curl's config.
+        options = [f"header = {json.dumps(f'{key}: {value}', ensure_ascii=False)}"
+                   for key, value in headers.items()]
         if data is not None:
-            cmd.extend(["-d", json.dumps(data)])
-
-        _LOGGER.debug("Running curl command: %s", " ".join(cmd[:10]) + "...")
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await process.communicate()
-
-        if process.returncode != 0:
-            err = stderr.decode().strip()
-            _LOGGER.error("Curl failed with return code %s: %s", process.returncode, err)
-            raise HidroelectricaApiError(f"Curl failed: {err}")
-
-        output = stdout.decode().strip()
+            options.append(f"data-binary = {json.dumps(json.dumps(data, ensure_ascii=False), ensure_ascii=False)}")
+        config = ("\n".join(options) + "\n").encode()
+        async with self._request_slots:
+            if time.monotonic() < self._retry_after:
+                raise HidroelectricaApiError("iHidro limitează temporar cererile.")
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    "curl", "--disable", "--config", "-", "--silent",
+                    "--proto", "=https", "--max-time", str(API_TIMEOUT),
+                    "--request", method, "--write-out", "\n%{http_code}", url,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            except OSError:
+                raise HidroelectricaApiError("Transportul curl nu este disponibil.") from None
+            try:
+                stdout, _ = await asyncio.wait_for(process.communicate(config), API_TIMEOUT + 2)
+            except (TimeoutError, asyncio.CancelledError) as err:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
+                if isinstance(err, asyncio.CancelledError):
+                    raise
+                raise HidroelectricaApiError("Cererea iHidro a expirat.") from None
+        if process.returncode:
+            raise HidroelectricaApiError(f"Eroare transport iHidro (curl {process.returncode}).")
+        body, _, status = stdout.rpartition(b"\n")
+        if status == b"429":
+            self._retry_after = time.monotonic() + 60
+        if status == b"401":
+            raise HidroelectricaAuthError("Sesiune iHidro respinsă.")
+        if len(status) != 3 or not status.startswith(b"2") or not status.isdigit():
+            raise HidroelectricaApiError("iHidro a returnat HTTP " +
+                                       (status.decode() if status.isdigit() else "necunoscut") + ".")
         try:
-            return json.loads(output)
-        except json.JSONDecodeError as exc:
-            _LOGGER.error("Failed to decode JSON from curl output: %s", output[:500])
-            raise HidroelectricaApiError(f"JSON decode error: {exc}")
+            result = json.loads(body)
+        except (ValueError, UnicodeError):
+            raise HidroelectricaApiError("Răspuns iHidro non-JSON.") from None
+        if not isinstance(result, dict):
+            raise HidroelectricaApiError("Structură de răspuns iHidro neașteptată.")
+        if any(str(result.get(key, "")) == "401" for key in ("status", "status_code")):
+            raise HidroelectricaAuthError("Sesiune iHidro respinsă.")
+        return result
 
     async def async_login(self) -> bool:
         """Autentificare completă în 3 pași."""
-        _LOGGER.debug("[LOGIN] Pornire autentificare pentru '%s'.", self._username)
 
         # ── Pas 1: GetId ──
         resp_id = await self._run_curl(
@@ -158,6 +138,8 @@ class HidroelectricaApiClient:
         )
 
         data_id = self._extract_data(resp_id, "GetId")
+        if not isinstance(data_id, dict):
+            raise HidroelectricaApiError("Răspuns GetId neașteptat.")
         self._key = data_id.get("key")
         self._token_id = data_id.get("tokenId")
 
@@ -194,79 +176,72 @@ class HidroelectricaApiClient:
         )
 
         data_login = self._extract_data(resp_login, "ValidateUserLogin")
+        if not isinstance(data_login, dict):
+            raise HidroelectricaApiError("Răspuns ValidateUserLogin neașteptat.")
         table = data_login.get("Table", [])
+        if not isinstance(table, list):
+            raise HidroelectricaApiError("Format de autentificare iHidro neașteptat.")
         if not table:
             raise HidroelectricaAuthError("Autentificare eșuată — credențiale invalide sau cont blocat.")
 
         first_row = table[0]
+        if not isinstance(first_row, dict):
+            raise HidroelectricaApiError("Format de autentificare iHidro neașteptat.")
         self._user_id = first_row.get("UserID", "")
         self._session_token = first_row.get("SessionToken", "")
 
         if not self._user_id or not self._session_token:
             raise HidroelectricaAuthError("Autentificare eșuată — UserID sau SessionToken lipsă.")
 
-        self._token_obtained_at = time.monotonic()
         self._token_generation += 1
 
-        _LOGGER.debug("[LOGIN] Pas 2 OK: UserID=%s.", self._user_id)
+        _LOGGER.debug("[LOGIN] Sesiune iHidro deschisă.")
         return True
 
     async def async_ensure_authenticated(self) -> bool:
         """Asigură că avem o sesiune validă."""
+        async with self._auth_lock:
+            return await self._ensure_session_locked()
+
+    async def _ensure_session_locked(self) -> bool:
+        if self._auth_rejected:
+            raise HidroelectricaAuthError("Reconectarea contului iHidro este necesară.")
         if self._session_token:
             return True
-
-        async with self._auth_lock:
-            if self._session_token:
-                return True
+        try:
             return await self.async_login()
+        except HidroelectricaAuthError:
+            self._auth_rejected = True
+            raise
 
     def _build_auth_headers(self) -> dict[str, str]:
-        """Construiește headerele post-autentificare."""
         basic = base64.b64encode(f"{self._user_id}:{self._session_token}".encode()).decode()
         return {**POST_AUTH_HEADERS, "Authorization": f"Basic {basic}"}
 
-    async def _post_auth(self, endpoint: str, payload: dict, label: str = "request") -> dict | None:
-        """POST autentificat cu retry automat la 401."""
-        await self.async_ensure_authenticated()
-
-        gen_before = self._token_generation
+    async def _post_auth(self, endpoint: str, payload: dict) -> dict:
+        """Retry once on authentication failure, with one shared renewal."""
         url = f"{API_BASE}{endpoint}"
+        await self.async_ensure_authenticated()
+        generation = self._token_generation
+
+        async def send():
+            body = {**payload, "UserID": self._user_id} if "UserID" in payload else payload
+            return await self._run_curl("POST", url, self._build_auth_headers(), body)
 
         try:
-            resp = await self._run_curl(
-                method="POST",
-                url=url,
-                headers=self._build_auth_headers(),
-                data=payload
-            )
-
-            # Check for error in response if standard format
-            if isinstance(resp, dict) and resp.get("status") == 401:
-                raise HidroelectricaApiError("401 Unauthorized")
-
-            return resp
-
-        except Exception as exc:
-            _LOGGER.warning("[%s] Request failed: %s. Attempting re-login.", label, exc)
-            if self._token_generation == gen_before:
-                self.invalidate_session()
-                try:
-                    await self.async_ensure_authenticated()
-                    return await self._run_curl(
-                        method="POST",
-                        url=url,
-                        headers=self._build_auth_headers(),
-                        data=payload
-                    )
-                except Exception as retry_exc:
-                    _LOGGER.error("[%s] Retry also failed: %s", label, retry_exc)
-                    raise HidroelectricaApiError(
-                        f"[{label}] Eșuat după retry: {retry_exc}"
-                    ) from retry_exc
-            raise HidroelectricaApiError(
-                f"[{label}] Eșuat (token deja reînnoit de alt apel): {exc}"
-            ) from exc
+            return await send()
+        except HidroelectricaAuthError:
+            async with self._auth_lock:
+                if self._token_generation == generation:
+                    self._session_token = None
+                await self._ensure_session_locked()
+            _LOGGER.debug("Sesiunea iHidro a fost verificată din nou.")
+            try:
+                return await send()
+            except HidroelectricaAuthError:
+                async with self._auth_lock:
+                    self._auth_rejected = True
+                raise
 
     @staticmethod
     def _extract_data(response: dict, label: str) -> dict:
@@ -279,26 +254,33 @@ class HidroelectricaApiClient:
     async def async_fetch_user_setting(self) -> dict:
         """GetUserSetting — returnează tot JSON-ul brut."""
         payload = {"UserID": self._user_id}
-        resp = await self._post_auth(endpoint=ENDPOINT_GET_USER_SETTING, payload=payload, label="GetUserSetting")
+        resp = await self._post_auth(endpoint=ENDPOINT_GET_USER_SETTING, payload=payload)
         return resp if resp else {}
 
     async def async_fetch_utility_accounts(self) -> list[dict]:
         """Extrage lista conturilor din GetUserSetting."""
         resp = await self.async_fetch_user_setting()
-        data = resp.get("result", {}).get("Data", {})
+        data = self._extract_data(resp, "GetUserSetting")
+        if not isinstance(data, dict):
+            raise HidroelectricaApiError("Lista contractelor iHidro are un format neașteptat.")
 
         accounts: list[dict] = []
         seen: set[str] = set()
 
         for table_key in ("Table1", "Table2"):
-            for entry in data.get(table_key, []) or []:
-                uan = entry.get("UtilityAccountNumber", "").strip()
+            table = data.get(table_key) or []
+            if not isinstance(table, list):
+                raise HidroelectricaApiError("Lista contractelor iHidro are un format neașteptat.")
+            for entry in table:
+                if not isinstance(entry, dict):
+                    continue
+                uan = str(entry.get("UtilityAccountNumber") or "").strip()
                 if uan and uan not in seen:
                     seen.add(uan)
                     accounts.append({
                         "contractAccountID": uan,
-                        "accountNumber": entry.get("AccountNumber", ""),
-                        "address": entry.get("Address", ""),
+                        "accountNumber": str(entry.get("AccountNumber") or "").strip(),
+                        "address": str(entry.get("Address") or ""),
                         "pod": entry.get("Pod", ""),
                         "equipmentNo": entry.get("EquipmentNo", ""),
                         "isDefault": entry.get("IsDefaultAccount", False),
@@ -313,7 +295,7 @@ class HidroelectricaApiClient:
             "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_MULTI_METER, payload, f"GetMultiMeter({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_MULTI_METER, payload)
 
     async def async_fetch_window_dates_enc(self, utility_account_number: str, account_number: str) -> dict | None:
         """GetWindowDatesENC — ferestre autocitire enc."""
@@ -323,7 +305,7 @@ class HidroelectricaApiClient:
             "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_WINDOW_DATES_ENC, payload, f"GetWindowDatesENC({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_WINDOW_DATES_ENC, payload)
 
     async def async_fetch_window_dates(self, utility_account_number: str, account_number: str) -> dict | None:
         """GetWindowDates — ferestre autocitire."""
@@ -333,7 +315,7 @@ class HidroelectricaApiClient:
             "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_WINDOW_DATES, payload, f"GetWindowDates({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_WINDOW_DATES, payload)
 
     async def async_fetch_meter_counter_series(self, utility_account_number: str, installation_number: str, pod_value: str) -> dict | None:
         """GetMeterCounterSeries — serii contor pentru istoric."""
@@ -343,7 +325,7 @@ class HidroelectricaApiClient:
             "podValue": pod_value,
             "LanguageCode": DEFAULT_LANGUAGE,
         }
-        return await self._post_auth(ENDPOINT_GET_METER_COUNTER_SERIES, payload, f"GetMeterCounterSeries({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_METER_COUNTER_SERIES, payload)
 
     async def async_fetch_meter_read_history(self, utility_account_number: str, installation_number: str, pod_value: str, serial_numbers: list | None = None) -> dict | None:
         """GetMeterReadHistory — istoric citiri contor."""
@@ -354,7 +336,7 @@ class HidroelectricaApiClient:
             "InstallationNumber": installation_number,
             "SerialNumber": serial_numbers or [],
         }
-        return await self._post_auth(ENDPOINT_GET_METER_READ_HISTORY, payload, f"GetMeterReadHistory({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_METER_READ_HISTORY, payload)
 
     async def async_fetch_pods(self, utility_account_number: str, account_number: str) -> dict | None:
         """GetPods — puncte de livrare pentru autocitire."""
@@ -364,7 +346,7 @@ class HidroelectricaApiClient:
             "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_PODS, payload, f"GetPods({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_PODS, payload)
 
     async def async_fetch_previous_meter_read(self, utility_account_number: str, installation_number: str = "", pod_value: str = "", customer_number: str = "") -> dict | None:
         """GetPreviousMeterRead — citirea anterioară a contorului."""
@@ -378,7 +360,7 @@ class HidroelectricaApiClient:
             "CustomerNumber": customer_number,
             "Distributor": "",
         }
-        return await self._post_auth(ENDPOINT_GET_PREVIOUS_METER_READ, payload, f"GetPreviousMeterRead({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_PREVIOUS_METER_READ, payload)
 
     async def async_fetch_bill(self, utility_account_number: str, account_number: str) -> dict | None:
         """GetBill — factura curentă."""
@@ -389,7 +371,7 @@ class HidroelectricaApiClient:
             "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_BILL, payload, f"GetBill({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_BILL, payload)
 
     async def async_fetch_billing_history(self, utility_account_number: str, account_number: str, from_date: str = "", to_date: str = "") -> dict | None:
         """GetBillingHistoryList — istoricul facturilor."""
@@ -401,7 +383,7 @@ class HidroelectricaApiClient:
             "FromDate": from_date,
             "ToDate": to_date,
         }
-        return await self._post_auth(ENDPOINT_GET_BILLING_HISTORY, payload, f"GetBillingHistory({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_BILLING_HISTORY, payload)
 
     async def async_fetch_usage(self, utility_account_number: str, account_number: str) -> dict | None:
         """GetUsageGeneration — istoric consum/generare."""
@@ -415,4 +397,4 @@ class HidroelectricaApiClient:
             "UserID": self._user_id, "UtilityAccountNumber": utility_account_number,
             "AccountNumber": account_number,
         }
-        return await self._post_auth(ENDPOINT_GET_USAGE, payload, f"GetUsageGeneration({utility_account_number})")
+        return await self._post_auth(ENDPOINT_GET_USAGE, payload)

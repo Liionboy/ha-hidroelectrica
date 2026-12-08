@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from homeassistant.helpers.selector import SelectOptionDict
@@ -78,32 +80,21 @@ def format_number_ro(value: float | int | str) -> str:
     return text.replace(".", ",")
 
 
-def parse_romanian_amount(value_str: str) -> float:
-    """Parsează o sumă în format românesc ("1.234,56" sau "1234,56") la float.
-
-    Args:
-        value_str: String cu suma în format românesc
-
-    Returns:
-        Valoarea numerică ca float
-
-    Raises:
-        ValueError: Dacă string-ul nu poate fi parsat
-    """
-    if not value_str:
-        return 0.0
-
-    # Curață spațiile
-    value_str = value_str.strip()
-
-    # Înlocuiește separatoarele românești cu separatorii standard Python
-    # "1.234,56" → "1234.56"
-    value_str = value_str.replace(".", "").replace(",", ".")
-
+def parse_romanian_amount(value: str | int | float | None) -> Decimal:
+    """Parse explicit Romanian or decimal notation, without treating blank as zero."""
+    if value is None or isinstance(value, bool):
+        raise ValueError("Missing amount")
+    text = str(value).strip().replace("\u00a0", " ").replace("\u202f", " ")
+    if "," in text:
+        if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:[. ]\d{3})+),\d+", text):
+            raise ValueError("Invalid amount")
+        text = text.replace(".", "").replace(" ", "").replace(",", ".")
+    elif not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):
+        raise ValueError("Invalid amount")
     try:
-        return float(value_str)
-    except ValueError as exc:
-        raise ValueError(f"Cannot parse Romanian amount: {value_str}") from exc
+        return Decimal(text)
+    except InvalidOperation:
+        raise ValueError("Invalid amount") from None
 
 
 def format_date_ro(

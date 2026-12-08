@@ -8,15 +8,31 @@
         },
         "description": "Introdu credențialele tale de pe portalul iHidro.ro pentru a monitoriza consumul și facturile.",
         "title": "Autentificare Hidroelectrica"
+      },
+      "accounts": {
+        "title": "Alege locurile de consum",
+        "data": {
+          "selected_accounts": "Locuri de consum"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconectează contul iHidro",
+        "description": "Reintrodu parola contului iHidro.",
+        "data": {
+          "password": "Parolă"
+        }
       }
     },
     "error": {
       "invalid_auth": "Autentificare eșuată. Verifică email-ul sau parola.",
       "cannot_connect": "Eroare de conectare la serverele Hidroelectrica.",
-      "unknown": "S-a produs o eroare neașteptată."
+      "unknown": "S-a produs o eroare neașteptată.",
+      "select_accounts": "Selectează cel puțin un loc de consum.",
+      "no_accounts": "Nu există locuri de consum disponibile."
     },
     "abort": {
-      "already_configured": "Contul este deja configurat."
+      "already_configured": "Contul este deja configurat.",
+      "reauth_successful": "Contul iHidro a fost reconectat."
     }
   },
   "entity": {
@@ -36,6 +52,25 @@
       "monthly_usage": {
         "name": "Consum Lunar estimat"
       }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configurează locurile de consum",
+        "data": {
+          "selected_accounts": "Locuri de consum",
+          "update_interval": "Interval de actualizare (secunde)"
+        }
+      }
+    },
+    "error": {
+      "select_accounts": "Selectează cel puțin un loc de consum."
+    },
+    "abort": {
+      "no_accounts": "Nu există locuri de consum disponibile.",
+      "invalid_auth": "Autentificare eșuată. Verifică email-ul sau parola.",
+      "cannot_connect": "Eroare de conectare la serverele Hidroelectrica."
     }
   }
 }

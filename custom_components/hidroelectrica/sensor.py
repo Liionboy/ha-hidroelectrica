@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+from decimal import Decimal
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import ATTRIBUTION, DOMAIN
 from .coordinator import HidroelectricaCoordinator
@@ -31,7 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 
 def _parse_date_dmy(date_str: str) -> datetime | None:
     """Parsează o dată în diverse formate. Returnează None dacă eșuează."""
-    if not date_str:
+    if not isinstance(date_str, str) or not date_str:
         return None
     # Dacă conține spațiu + timp (ex: "06/15/2021 00:00:00"), trunchiem
     clean = date_str.rstrip("Z").split(" ")[0] if " " in date_str else date_str.rstrip("Z")
@@ -65,16 +68,6 @@ def _extract_year_from_dmy(date_str: str) -> int | None:
         except (ValueError, TypeError):
             pass
     return None
-
-def _format_duedate_yyyymmdd(duedate: str) -> str:
-    """Formatează duedate din format yyyyMMdd (ex: '20260316') în dd/MM/yyyy."""
-    if not duedate or len(duedate) != 8:
-        return duedate or "Necunoscut"
-    try:
-        parsed = datetime.strptime(duedate, "%Y%m%d")
-        return parsed.strftime("%d/%m/%Y")
-    except ValueError:
-        return duedate
 
 def _get_meter_read_list(data: dict | None) -> list:
     """Extrage lista de citiri din GetMeterReadHistory.
@@ -112,7 +105,7 @@ def _get_billing_list(data: dict | None) -> list:
     if not isinstance(result, dict):
         return []
     bh_list = result.get("objBillingHistoryEntity", [])
-    if bh_list:
+    if isinstance(bh_list, list) and bh_list:
         return bh_list
     data_inner = result.get("Data", {})
     if isinstance(data_inner, list):
@@ -120,7 +113,7 @@ def _get_billing_list(data: dict | None) -> list:
     if isinstance(data_inner, dict):
         for key in ("objBillingHistoryData", "objBillingData"):
             lst = data_inner.get(key, [])
-            if lst:
+            if isinstance(lst, list) and lst:
                 return lst
     return []
 
@@ -180,7 +173,7 @@ def _compute_closing_date(wd: dict) -> str:
 
     Soluția: calculăm durata ferestrei și adăugăm la NextMonthOpeningDate.
     """
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     opening_day = wd.get("OpeningDate", "")
     closing_day = wd.get("ClosingDate", "")
@@ -190,13 +183,11 @@ def _compute_closing_date(wd: dict) -> str:
         try:
             open_d = int(opening_day)
             close_d = int(closing_day)
-            durata = close_d - open_d
-            if durata < 0:
-                # Fereastra trece peste granița lunii (ex: 28 → 2)
-                # Estimăm ~30 zile în lună
-                durata = (30 - open_d) + close_d
             dt_opening = datetime.strptime(next_opening, "%d/%m/%Y")
-            dt_closing = dt_opening + timedelta(days=durata)
+            if dt_opening.day != open_d:
+                return wd.get("NextMonthClosingDate", "")
+            first_next_month = (dt_opening.replace(day=28) + timedelta(days=4)).replace(day=1)
+            dt_closing = (first_next_month if close_d < open_d else dt_opening).replace(day=close_d)
             return dt_closing.strftime("%d/%m/%Y")
         except (ValueError, IndexError):
             pass
@@ -302,6 +293,7 @@ def _get_latest_meter_read(
     Dacă register_filter e specificat (ex: "1.8.0"), returnează doar citiri cu acel Registers.
     """
     reads = _get_meter_read_list(data)
+    reads = [r for r in reads if isinstance(r, dict) and _parse_date_dmy(r.get("Date"))]
     if not reads:
         return None
 
@@ -312,11 +304,12 @@ def _get_latest_meter_read(
             if str(r.get("CounterSeries", "")) == str(active_series)
             or str(r.get("MeterCounterSeriesId", "")) == str(active_series)
         ]
-        if filtered:
-            reads = filtered
+        reads = filtered
+        if not reads:
+            return None
 
     if register_filter:
-        reads = [r for r in reads if r.get("Registers") == register_filter]
+        reads = [r for r in reads if r.get("Registers") in (("1.8.0_P", "2.8.0") if register_filter == "1.8.0_P" else (register_filter,))]
         if not reads:
             return None
 
@@ -481,10 +474,13 @@ def _build_sensors_for_coordinator(
     sensors.append(SoldFacturaSensor(coordinator, config_entry))
     sensors.append(FacturaRestantaSensor(coordinator, config_entry))
     sensors.append(IndexEnergieSensor(coordinator, config_entry))
+    sensors.append(SyncStatusSensor(coordinator, config_entry))
+    sensors.append(LatestInvoiceSensor(coordinator, config_entry))
+    sensors.append(PaymentDueSensor(coordinator, config_entry))
 
     # CitirePermisaSensor — doar la non-prosumator
     reads_early = _get_meter_read_list(coordinator.data)
-    is_prosumer = any(r.get("Registers") == "1.8.0_P" for r in reads_early)
+    is_prosumer = any(r.get("Registers") in ("1.8.0_P", "2.8.0") for r in reads_early)
     if not is_prosumer:
         sensors.append(CitirePermisaSensor(coordinator, config_entry))
     else:
@@ -683,10 +679,36 @@ class DateContractSensor(HidroelectricaEntity):
         return attrs
 
 
-class SoldFacturaSensor(HidroelectricaEntity):
-    """Senzor pentru soldul facturii / balanța curentă."""
+def _amount(value):
+    try:
+        return parse_romanian_amount(value)
+    except ValueError:
+        return None
 
-    _attr_icon = "mdi:currency-eur"
+
+def _due_date(bill):
+    value = bill.get("duedate")
+    if isinstance(value, str) and len(value) == 8 and value.isdigit():
+        try:
+            return datetime.strptime(value, "%Y%m%d").date()
+        except ValueError:
+            pass
+    parsed = _parse_date_dmy(value)
+    return parsed.date() if parsed else None
+
+
+def _latest_invoice(data):
+    dated = [
+        (date, row) for row in _get_billing_list(data)
+        if isinstance(row, dict) and (date := _parse_date_dmy(row.get("invoiceDate")))
+    ]
+    return max(dated, key=lambda item: (item[0], str(item[1].get("invoiceId") or item[1].get("exbel") or "")))[1] if dated else None
+
+
+class SoldFacturaSensor(HidroelectricaEntity):
+    """Report the supplier balance, not the value of the last invoice."""
+
+    _attr_icon = "mdi:cash"
     _attr_translation_key = "sold_factura"
 
     def __init__(self, coordinator, config_entry):
@@ -694,73 +716,41 @@ class SoldFacturaSensor(HidroelectricaEntity):
         self._attr_name = "Sold factură"
         self._attr_unique_id = f"{DOMAIN}_sold_factura_{self._uan}"
         self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_sold_factura"
-        self._last_native_value: str | None = None
-        self._last_attrs: dict[str, Any] = {"attribution": ATTRIBUTION}
 
     @property
     def native_value(self) -> str | None:
-        bill = _get_bill_result(self.coordinator.data)
-        if not bill:
-            return self._last_native_value if self._last_native_value is not None else "Nu"
-        rembalance = bill.get("rembalance", "0")
-        try:
-            val = parse_romanian_amount(str(rembalance))
-            if val > 0:
-                self._last_native_value = "Da"
-            elif val < 0:
-                self._last_native_value = "Credit"
-            else:
-                self._last_native_value = "Nu"
-            return self._last_native_value
-        except (ValueError, TypeError):
-            return self._last_native_value if self._last_native_value is not None else "Nu"
+        balance = _amount(_get_bill_result(self.coordinator.data).get("rembalance"))
+        if balance is None:
+            return None
+        return "Da" if balance > 0 else "Credit" if balance < 0 else "Nu"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         bill = _get_bill_result(self.coordinator.data)
-        if not bill:
-            return self._last_attrs
-
-        attrs: dict[str, Any] = {}
-        rembalance = bill.get("rembalance", "0")
-        try:
-            rem_val = parse_romanian_amount(str(rembalance))
-            if rem_val > 0:
-                attrs["Sold"] = f"{format_ron(rem_val)} lei"
-                attrs["Status"] = "De plată"
-            elif rem_val < 0:
-                attrs["Sold"] = f"-{format_ron(abs(rem_val))} lei"
-                attrs["Status"] = "Credit (prosumator)"
-            else:
-                attrs["Sold"] = "0,00 lei"
-                attrs["Status"] = "Achitat integral"
-        except (ValueError, TypeError):
-            attrs["Sold"] = "Necunoscut"
-            attrs["Status"] = "Necunoscut"
-
-        billamount = bill.get("billamount", "")
-        if billamount:
-            try:
-                bill_val = parse_romanian_amount(str(billamount))
-                attrs["Suma ultimei facturi"] = f"{format_ron(bill_val)} lei"
-            except (ValueError, TypeError):
-                attrs["Suma ultimei facturi"] = f"{billamount} lei"
-
-        duedate = bill.get("duedate", "")
-        if duedate:
-            attrs["Data scadenței"] = _format_duedate_yyyymmdd(duedate)
-
-        invoicenumber = bill.get("invoicenumber", "")
-        if invoicenumber and not invoicenumber.endswith("=="):
-            attrs["Număr factură"] = invoicenumber
-
-        attrs["attribution"] = ATTRIBUTION
-        self._last_attrs = attrs
+        balance = _amount(bill.get("rembalance"))
+        last_amount = _amount(bill.get("billamount"))
+        due = _due_date(bill)
+        attrs = {
+            "balance_ron": float(balance) if balance is not None else None,
+            "payable_ron": float(max(balance, 0)) if balance is not None else None,
+            "credit_ron": float(max(-balance, 0)) if balance is not None else None,
+            "last_invoice_amount_ron": float(last_amount) if last_amount is not None else None,
+            "due_date": due.isoformat() if due else None,
+            "data_fresh": self.coordinator.section_is_fresh("bill"),
+            "attribution": ATTRIBUTION,
+        }
+        if balance is not None:
+            attrs["Sold"] = f"{format_ron(balance)} lei"
+            attrs["Status"] = "De plată" if balance > 0 else "Credit" if balance < 0 else "Achitat integral"
+        if last_amount is not None:
+            attrs["Suma ultimei facturi"] = f"{format_ron(last_amount)} lei"
+        if due:
+            attrs["Data scadenței"] = due.strftime("%d/%m/%Y")
         return attrs
 
 
 class FacturaRestantaSensor(HidroelectricaEntity):
-    """Senzor pentru afișarea facturilor restante (neplătite și scadente)."""
+    """A positive balance becomes overdue only after the reported due date."""
 
     _attr_icon = "mdi:invoice-text-arrow-left"
     _attr_translation_key = "factura_restanta"
@@ -770,92 +760,106 @@ class FacturaRestantaSensor(HidroelectricaEntity):
         self._attr_name = "Factură restantă"
         self._attr_unique_id = f"{DOMAIN}_factura_restanta_{self._uan}"
         self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_factura_restanta"
-        self._last_attrs: dict[str, Any] = {}
-
-    def _is_overdue(self) -> bool:
-        bill = _get_bill_result(self.coordinator.data)
-        if not bill:
-            return False
-
-        rembalance = bill.get("rembalance", "0")
-        try:
-            val = parse_romanian_amount(str(rembalance))
-            if val <= 0:
-                return False
-        except (ValueError, TypeError):
-            return False
-
-        duedate = bill.get("duedate", "")
-        if duedate and len(duedate) == 8:
-            try:
-                due = datetime.strptime(duedate, "%Y%m%d")
-                return datetime.now() > due
-            except ValueError:
-                pass
-
-        return False
 
     @property
     def native_value(self) -> str | None:
-        return "Da" if self._is_overdue() else "Nu"
+        bill = _get_bill_result(self.coordinator.data)
+        balance, due = _amount(bill.get("rembalance")), _due_date(bill)
+        if balance is None or (balance > 0 and due is None):
+            return None
+        return "Da" if balance > 0 and dt_util.now().date() > due else "Nu"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         data = self.coordinator.data
-        if not data:
-            attrs = {
-                "Total neachitat": "0,00 lei",
-                "Detalii": "Nu există facturi restante",
-                "attribution": ATTRIBUTION,
-            }
-            # păstrăm ultimele metadate utile dacă temporar lipsesc datele din API
-            for k in ("Ultima factură emisă", "Tip", "Scadentă"):
-                if k in self._last_attrs:
-                    attrs[k] = self._last_attrs[k]
-            return attrs
-
-        attrs: dict[str, Any] = {}
-        bill = _get_bill_result(data)
-
-        if self._is_overdue():
-            rembalance = bill.get("rembalance", "0")
-            try:
-                val = parse_romanian_amount(str(rembalance))
-                duedate = _format_duedate_yyyymmdd(bill.get("duedate", ""))
-                attrs["Factură restantă"] = (
-                    f"Datorie de {format_ron(val)} lei (scadentă {duedate})"
-                )
-                attrs["Total neachitat"] = f"{format_ron(val)} lei"
-            except (ValueError, TypeError):
-                attrs["Total neachitat"] = "Necunoscut"
-        else:
+        balance = _amount(_get_bill_result(data).get("rembalance"))
+        status = self.native_value
+        attrs = {"attribution": ATTRIBUTION}
+        if status == "Da":
+            attrs["Total neachitat"] = f"{format_ron(balance)} lei"
+        elif status == "Nu":
             attrs["Total neachitat"] = "0,00 lei"
-
-        billing_list = _get_billing_list(data)
-        if billing_list:
-            def sort_key(e):
-                parsed = _parse_date_dmy(e.get("invoiceDate", ""))
-                return parsed if parsed else datetime.min
-
-            latest = max(billing_list, key=sort_key)
-            attrs["────"] = ""
-            attrs["Ultima factură emisă"] = (
-                f"{latest.get('amount', 'N/A')} lei din {latest.get('invoiceDate', 'N/A')}"
-            )
-            if latest.get("invoiceType"):
-                attrs["Tip"] = latest["invoiceType"]
-            if latest.get("dueDate"):
-                attrs["Scadentă"] = latest["dueDate"]
-        else:
-            # fallback: dacă refresh-ul curent vine fără billing_list,
-            # păstrăm atributele ultimului set valid (evită nevoia de reload manual)
-            for k in ("Ultima factură emisă", "Tip", "Scadentă"):
-                if k in self._last_attrs:
-                    attrs[k] = self._last_attrs[k]
-
-        attrs["attribution"] = ATTRIBUTION
-        self._last_attrs = attrs
+        invoice = _latest_invoice(data)
+        if invoice:
+            amount = _amount(invoice.get("amount"))
+            if amount is not None:
+                attrs["Ultima factură emisă"] = f"{format_ron(amount)} lei din {invoice['invoiceDate']}"
+            if invoice.get("invoiceType"):
+                attrs["Tip"] = invoice["invoiceType"]
+            if invoice.get("dueDate"):
+                attrs["Scadentă"] = invoice["dueDate"]
         return attrs
+
+
+class SyncStatusSensor(HidroelectricaEntity):
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_name = "Ultima sincronizare"
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry)
+        self._attr_unique_id = f"{DOMAIN}_ultima_sincronizare_{self._uan}"
+        self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_ultima_sincronizare"
+
+    @property
+    def native_value(self):
+        stamp = (self.coordinator.data or {}).get("last_sync")
+        return datetime.fromisoformat(stamp) if stamp else None
+
+    @property
+    def extra_state_attributes(self):
+        data = self.coordinator.data or {}
+        return {"stale_sections": data.get("stale_sections", []),
+                "poll_ok": self.coordinator.last_update_success and data.get("poll_ok", False)}
+
+
+class LatestInvoiceSensor(HidroelectricaEntity):
+    _attr_name = "Ultima factură"
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry)
+        self._attr_unique_id = f"{DOMAIN}_ultima_factura_{self._uan}"
+        self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_ultima_factura"
+
+    @property
+    def native_value(self):
+        invoice = _latest_invoice(self.coordinator.data)
+        if not invoice:
+            return None
+        identity = invoice.get("invoiceId") or invoice.get("exbel") or [
+            invoice.get(key) for key in ("invoiceDate", "amount", "invoiceType")
+        ]
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
+
+    @property
+    def extra_state_attributes(self):
+        invoice = _latest_invoice(self.coordinator.data) or {}
+        amount = _amount(invoice.get("amount"))
+        issued = _parse_date_dmy(invoice.get("invoiceDate"))
+        return {"amount_ron": float(amount) if amount is not None else None,
+                "issued_date": invoice.get("invoiceDate"),
+                "issued_date_iso": issued.date().isoformat() if issued else None,
+                "invoice_type": invoice.get("invoiceType"),
+                "data_fresh": bool(invoice) and self.coordinator.section_is_fresh("billing_history")}
+
+
+class PaymentDueSensor(HidroelectricaEntity):
+    _attr_device_class = SensorDeviceClass.DATE
+    _attr_name = "Scadență plată"
+
+    def __init__(self, coordinator, config_entry):
+        super().__init__(coordinator, config_entry)
+        self._attr_unique_id = f"{DOMAIN}_scadenta_plata_{self._uan}"
+        self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_scadenta_plata"
+
+    @property
+    def native_value(self):
+        bill = _get_bill_result(self.coordinator.data)
+        balance = _amount(bill.get("rembalance"))
+        return _due_date(bill) if balance is not None and balance > 0 else None
+
+    @property
+    def extra_state_attributes(self):
+        return {"data_fresh": self.coordinator.section_is_fresh("bill")}
 
 
 class IndexEnergieSensor(HidroelectricaEntity):
@@ -882,8 +886,6 @@ class IndexEnergieSensor(HidroelectricaEntity):
             return self._last_valid_value
 
         latest = _get_latest_meter_read(data, register_filter="1.8.0")
-        if not latest:
-            latest = _get_latest_meter_read(data)
         if latest:
             idx = latest.get("Index")
             if idx is not None:
@@ -895,7 +897,7 @@ class IndexEnergieSensor(HidroelectricaEntity):
                     pass
 
         prev = _get_previous_meter_read(data)
-        if prev:
+        if prev and prev.get("registerNo") == "1.8.0":
             prev_val = prev.get("prevMRResult")
             if prev_val is not None:
                 try:
@@ -904,11 +906,6 @@ class IndexEnergieSensor(HidroelectricaEntity):
                     return value
                 except (ValueError, TypeError):
                     pass
-
-        mcs_index, _ = _get_meter_counter_series_fallback(data)
-        if mcs_index is not None:
-            self._last_valid_value = mcs_index
-            return mcs_index
 
         return self._last_valid_value
 
@@ -931,8 +928,6 @@ class IndexEnergieSensor(HidroelectricaEntity):
             attrs["Numărul dispozitivului"] = active_series
 
         latest = _get_latest_meter_read(data, register_filter="1.8.0")
-        if not latest:
-            latest = _get_latest_meter_read(data)
         if latest:
             attrs["────"] = ""
             attrs["Ultima citire validată"] = latest.get("Index", "N/A")
@@ -1056,7 +1051,7 @@ class IndexEnergieProdusSensor(HidroelectricaEntity):
             attrs["Ultima citire producție"] = "Nu sunt date disponibile"
 
         reads = _get_meter_read_list(data)
-        prod_reads = [r for r in reads if r.get("Registers") == "1.8.0_P"]
+        prod_reads = [r for r in reads if r.get("Registers") in ("1.8.0_P", "2.8.0")]
         if prod_reads:
             attrs["Total citiri producție"] = len(prod_reads)
 
@@ -1075,29 +1070,19 @@ class CitirePermisaSensor(HidroelectricaEntity):
         self._attr_unique_id = f"{DOMAIN}_citire_permisa_{self._uan}"
         self._custom_entity_id = f"sensor.{DOMAIN}_{self._uan}_citire_permisa"
 
-    def _is_window_open(self) -> bool:
-        data = self.coordinator.data
-        if not data:
-            return False
-
-        wd_plain = data.get("window_dates") or {}
-        plain_data = safe_get(wd_plain, "result", "Data", default={})
-        if isinstance(plain_data, dict):
-            val = plain_data.get("Is_Window_Open", "0")
-            if val in ("0", "1"):
-                return val == "1"
-
-        prev = data.get("previous_meter_read")
-        if prev and isinstance(prev, dict):
-            status = prev.get("status_code", 0)
-            if status == 200:
-                return True
-
-        return False
+    def _is_window_open(self) -> bool | None:
+        data = self.coordinator.data or {}
+        for section in ("window_dates", "window_dates_enc"):
+            if self.coordinator.section_is_fresh(section):
+                flag = str(safe_get(data, section, "result", "Data", "Is_Window_Open"))
+                if flag in {"0", "1"}:
+                    return flag == "1"
+        return None
 
     @property
     def native_value(self) -> str | None:
-        return "Da" if self._is_window_open() else "Nu"
+        is_open = self._is_window_open()
+        return None if is_open is None else "Da" if is_open else "Nu"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -1105,7 +1090,7 @@ class CitirePermisaSensor(HidroelectricaEntity):
         if not data:
             return {"attribution": ATTRIBUTION}
 
-        attrs: dict[str, Any] = {}
+        attrs: dict[str, Any] = {"data_fresh": self._is_window_open() is not None}
         wd = _get_window_data(data)
 
         if wd:
@@ -1119,7 +1104,7 @@ class CitirePermisaSensor(HidroelectricaEntity):
                 attrs["Indexul poate fi trimis până la"] = close_date
 
             is_open = self._is_window_open()
-            attrs["În perioadă de citire"] = "Da" if is_open else "Nu"
+            attrs["În perioadă de citire"] = self.native_value
 
             opening = wd.get("OpeningDate", "")
             closing = wd.get("ClosingDate", "")
@@ -1393,7 +1378,7 @@ class ArhivaPlatiSensor(HidroelectricaEntity):
 
         sorted_entries = sorted(entries, key=sort_key)
 
-        total = 0.0
+        total = Decimal(0)
         for idx, entry in enumerate(sorted_entries, start=1):
             amount_str = entry.get("amount", "0")
             payment_date = entry.get("paymentDate", "Necunoscut")
@@ -1402,7 +1387,7 @@ class ArhivaPlatiSensor(HidroelectricaEntity):
             try:
                 amount_float = parse_romanian_amount(str(amount_str))
             except (ValueError, TypeError):
-                amount_float = 0.0
+                amount_float = Decimal(0)
 
             total += amount_float
 
@@ -1474,7 +1459,7 @@ class ArhivaPlatiProsumatorSensor(HidroelectricaEntity):
 
         sorted_entries = sorted(entries, key=sort_key)
 
-        total = 0.0
+        total = Decimal(0)
         for idx, entry in enumerate(sorted_entries, start=1):
             amount_str = entry.get("amount", "0")
             payment_date = entry.get("paymentDate", "Necunoscut")
@@ -1483,7 +1468,7 @@ class ArhivaPlatiProsumatorSensor(HidroelectricaEntity):
             try:
                 amount_float = parse_romanian_amount(str(amount_str))
             except (ValueError, TypeError):
-                amount_float = 0.0
+                amount_float = Decimal(0)
 
             total += amount_float
 

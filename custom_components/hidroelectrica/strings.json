@@ -2,21 +2,56 @@
   "config": {
     "step": {
       "user": {
+        "title": "Sign in to iHidro",
+        "description": "Enter your iHidro credentials.",
         "data": {
-          "username": "Email (Utilizator iHidro)",
-          "password": "Parolă"
-        },
-        "description": "Introdu credențialele tale de pe portalul iHidro.ro pentru a monitoriza consumul și facturile.",
-        "title": "Autentificare Hidroelectrica"
+          "username": "iHidro email address",
+          "password": "Password"
+        }
+      },
+      "accounts": {
+        "title": "Select consumption locations",
+        "data": {
+          "selected_accounts": "Consumption locations"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect your iHidro account",
+        "description": "Enter your iHidro password again.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
-      "invalid_auth": "Autentificare eșuată. Verifică email-ul sau parola.",
-      "cannot_connect": "Eroare de conectare la serverele Hidroelectrica.",
-      "unknown": "S-a produs o eroare neașteptată."
+      "invalid_auth": "Check your iHidro email address and password.",
+      "cannot_connect": "Unable to contact iHidro.",
+      "unknown": "An unexpected error occurred.",
+      "select_accounts": "Select at least one consumption location.",
+      "no_accounts": "No consumption locations are available."
     },
     "abort": {
-      "already_configured": "Contul este deja configurat."
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "Your iHidro account was reconnected."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure consumption locations",
+        "data": {
+          "selected_accounts": "Consumption locations",
+          "update_interval": "Refresh interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "select_accounts": "Select at least one consumption location."
+    },
+    "abort": {
+      "no_accounts": "No consumption locations are available.",
+      "invalid_auth": "Check your iHidro email address and password.",
+      "cannot_connect": "Unable to contact iHidro."
     }
   }
 }

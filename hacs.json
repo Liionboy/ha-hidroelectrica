@@ -1,6 +1,6 @@
 {
-  "name": "Hidroelectrica România (iHidro)",
+  "name": "Hidroelectrica Rom\u00e2nia (iHidro)",
   "render_readme": true,
   "category": "integration",
-  "homeassistant": "2024.1.0"
+  "homeassistant": "2025.12.0"
 }

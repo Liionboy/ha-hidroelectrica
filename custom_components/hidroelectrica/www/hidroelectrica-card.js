@@ -1,8 +1,12 @@
+const HIDRO_PREFIX = "sensor.hidroelectrica_";
+const HIDRO_SUFFIX = "_sold_factura";
+const hidroCurrency = new Intl.NumberFormat("ro-RO", {style: "currency", currency: "RON"});
+
 class HidroelectricaCard extends HTMLElement {
   setConfig(config) {
-    this._config = { title: "Hidroelectrica", ...config };
-    this._cache = this._cache || {};
-    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this._config = {title: "Hidroelectrica", ...config};
+    if (!this.shadowRoot) this.attachShadow({mode: "open"});
+    this._render();
   }
 
   set hass(hass) {
@@ -12,103 +16,95 @@ class HidroelectricaCard extends HTMLElement {
 
   getCardSize() { return 5; }
 
-  _pick(namePart) {
-    const entries = Object.entries(this._hass.states || {});
-    const found = entries.find(([id]) => id.startsWith("sensor.hidroelectrica_") && id.includes(namePart));
-    return found ? found[1] : null;
-  }
-
-  _payableAmount() {
-    // 1) Prefer sold_factura attributes (de obicei cele mai precise)
-    const sold = this._pick("sold_factura");
-    if (sold?.attributes) {
-      const val =
-        sold.attributes["Sold"] ||
-        sold.attributes["Suma ultimei facturi"] ||
-        sold.attributes["Total neachitat"] ||
-        sold.attributes["De plată"] ||
-        sold.attributes["De plata"] ||
-        sold.attributes["total_neachitat"];
-      if (val && String(val).trim() !== "") return val;
-    }
-
-    // 2) Fallback: factura_restanta
-    const entries = Object.entries(this._hass.states || {}).filter(([id]) =>
-      id.startsWith("sensor.hidroelectrica_")
-    );
-    for (const [, st] of entries) {
-      const attrs = st.attributes || {};
-      if (attrs["Total neachitat"]) return attrs["Total neachitat"];
-      if (attrs["De plată"]) return attrs["De plată"];
-      if (attrs["De plata"]) return attrs["De plata"];
-      if (attrs["total_neachitat"]) return attrs["total_neachitat"];
-    }
-
-    return "-";
+  _selection(states) {
+    const anchors = Object.keys(states).filter(id => id.startsWith(HIDRO_PREFIX) && id.endsWith(HIDRO_SUFFIX));
+    const anchor = this._config.entity || (anchors.length === 1 ? anchors[0] : null);
+    if (!anchor) return null;
+    const prefix = anchor.startsWith(HIDRO_PREFIX) && anchor.endsWith(HIDRO_SUFFIX)
+      ? anchor.slice(0, -HIDRO_SUFFIX.length) : null;
+    return {
+      sold: states[anchor],
+      find: (field, suffix) => {
+        const entity = this._config[field] || (prefix && `${prefix}_${suffix}`);
+        return entity ? states[entity] : undefined;
+      },
+      archive: (this._config.archive_entities || (
+        prefix ? Object.keys(states).filter(id => id.startsWith(`${prefix}_arhiva_`)).sort().slice(0, 6) : []
+      )).map(id => states[id]).filter(Boolean),
+    };
   }
 
   _render() {
-    if (!this._hass) return;
-    const keep = (key, value) => {
-      const ok = value !== undefined && value !== null && String(value).trim() !== "" && String(value).trim() !== "-";
-      if (ok) {
-        this._cache[key] = value;
-        return value;
-      }
-      return this._cache[key] || "-";
+    if (!this.shadowRoot || !this._hass || !this._config) return;
+    const selection = this._selection(this._hass.states || {});
+    const doc = this.ownerDocument;
+    const add = (parent, tag, value) => {
+      const element = doc.createElement(tag);
+      if (value !== undefined) element.textContent = String(value);
+      parent.appendChild(element);
+      return element;
     };
-
-    const sold = this._pick("sold") || this._pick("sold_factura");
-    const restanta = this._pick("factura_restanta");
-    const totalNeachitat = this._payableAmount();
-    const soldAttrs = sold?.attributes || {};
-    const restAttrs = restanta?.attributes || {};
-    const soldAmount = soldAttrs["Sold"] || soldAttrs["Suma ultimei facturi"] || "-";
-    const soldStatus = soldAttrs["Status"] || sold?.state || "-";
-    const soldDue = soldAttrs["Data scadenței"] || soldAttrs["Data scadentei"] || "-";
-    const lastIssued = keep("lastIssued", restAttrs["Ultima factură emisă"]);
-    const lastType = keep("lastType", restAttrs["Tip"]);
-    const lastDue = keep("lastDue", restAttrs["Scadentă"] || restAttrs["Scadenta"]);
-    const idxCons = this._pick("index_energie_electrica") || this._pick("index_consum");
-    const idxProd = this._pick("index_energie_produsa") || this._pick("index_injectie");
-
-    const archive = Object.entries(this._hass.states || {})
-      .filter(([id]) => id.startsWith("sensor.hidroelectrica_") && id.includes("arhiva_"))
-      .slice(0, 6)
-      .map(([, st]) => `<li>${st.attributes?.friendly_name || "Arhivă"}: <b>${st.state}</b></li>`)
-      .join("");
-
-    this.shadowRoot.innerHTML = `
-      <ha-card>
-        <div class="wrap">
-          <div class="title">${this._config.title}</div>
-          <div class="grid">
-            <div><span>Sold</span><strong>${soldAmount}</strong></div>
-            <div><span>Status</span><strong>${soldStatus}</strong></div>
-            <div><span>Facturi curente (de plată)</span><strong>${totalNeachitat}</strong></div>
-            <div><span>Scadență</span><strong>${soldDue}</strong></div>
-            <div><span>Ultima factură emisă</span><strong>${lastIssued}</strong></div>
-            <div><span>Tip factură</span><strong>${lastType}</strong></div>
-            <div><span>Scadență (ultima)</span><strong>${lastDue}</strong></div>
-            <div><span>Index consum</span><strong>${idxCons?.state ?? "-"}</strong></div>
-            <div><span>Index producție</span><strong>${idxProd?.state ?? "-"}</strong></div>
-          </div>
-          <div class="subtitle">Arhivă</div>
-          <ul>${archive || "<li>Nu există date arhivă</li>"}</ul>
-        </div>
-      </ha-card>
-      <style>
-        .wrap{padding:14px}.title{font-size:16px;font-weight:700;margin-bottom:8px}
-        .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-        .grid div{background:var(--secondary-background-color);border-radius:10px;padding:8px}
-        .grid span{font-size:12px;color:var(--secondary-text-color);display:block}
-        .grid strong{font-size:14px}
-        .subtitle{margin-top:10px;font-size:13px;font-weight:600}
-        ul{margin:6px 0 0;padding-left:18px;font-size:12px}
-      </style>
+    const card = doc.createElement("ha-card");
+    const style = doc.createElement("style");
+    style.textContent = `
+      ha-card {padding: 14px; container-type: inline-size}
+      h2 {font-size: 16px; margin: 0 0 10px}
+      .grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 8px}
+      .grid div {background: var(--secondary-background-color); border-radius: 10px; padding: 8px; overflow-wrap: anywhere}
+      .grid small {display: block; color: var(--secondary-text-color); margin-bottom: 4px}
+      p, ul {margin: 8px 0 0; font-size: 13px}
     `;
+    add(card, "h2", this._config.title);
+    if (!selection || !selection.sold) {
+      add(card, "p", "Configurează entity cu senzorul Sold factură al locului de consum.");
+    } else {
+      const attrs = selection.sold.attributes || {};
+      const invoice = selection.find("invoice_entity", "ultima_factura")?.attributes || {};
+      const overdue = selection.find("overdue_entity", "factura_restanta")?.attributes || {};
+      const sync = selection.find("sync_entity", "ultima_sincronizare");
+      const state = entity => entity && !["unknown", "unavailable"].includes(entity.state)
+        ? entity.state : "—";
+      const available = state(selection.sold) !== "—";
+      const money = value => typeof value === "number" && Number.isFinite(value)
+        ? hidroCurrency.format(value) : "—";
+      const grid = add(card, "div");
+      grid.className = "grid";
+      for (const [label, value] of [
+        ["Sold", money(attrs.balance_ron)],
+        ["De plată (din sold)", money(attrs.payable_ron)],
+        ["Credit", money(attrs.credit_ron)],
+        ["Scadență", attrs.due_date || "—"],
+        ["Valoarea ultimei facturi", money(invoice.amount_ron ?? attrs.last_invoice_amount_ron)],
+        ["Ultima factură emisă", invoice.issued_date || overdue["Ultima factură emisă"] || "—"],
+        ["Index consum (kWh)", state(selection.find("consumption_entity", "index_energie_electrica"))],
+        ["Index injecție (kWh)", state(selection.find("production_entity", "index_energie_produsa"))],
+      ]) {
+        const cell = add(grid, "div");
+        add(cell, "small", label);
+        add(cell, "strong", value);
+      }
+      if (!available || attrs.data_fresh !== true || sync?.attributes?.poll_ok === false ||
+          sync?.attributes?.stale_sections?.length > 0) {
+        add(card, "p", "Unele date lipsesc sau nu au putut fi confirmate la ultima sincronizare.");
+      }
+      if (state(sync) !== "—") {
+        const time = new Date(sync.state);
+        if (!Number.isNaN(time.getTime())) add(card, "p", `Ultima sincronizare: ${time.toLocaleString("ro-RO")}`);
+      }
+      if (selection.archive.length) {
+        add(card, "p", "Arhivă");
+        const list = add(card, "ul");
+        for (const entity of selection.archive) {
+          add(list, "li", `${entity.attributes?.friendly_name || "Arhivă"}: ${state(entity)}`);
+        }
+      }
+    }
+    this.shadowRoot.replaceChildren(style, card);
   }
 }
-customElements.define("hidroelectrica-card", HidroelectricaCard);
+
+if (!customElements.get("hidroelectrica-card")) customElements.define("hidroelectrica-card", HidroelectricaCard);
 window.customCards = window.customCards || [];
-window.customCards.push({type:"hidroelectrica-card",name:"Hidroelectrica Card",description:"Card pentru senzori Hidroelectrica"});
+if (!window.customCards.some(card => card.type === "hidroelectrica-card")) {
+  window.customCards.push({type: "hidroelectrica-card", name: "Hidroelectrica Card"});
+}
