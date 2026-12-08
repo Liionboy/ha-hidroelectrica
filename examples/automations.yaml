@@ -6,13 +6,14 @@
   triggers:
     - trigger: state
       entity_id: sensor.hidroelectrica_example_ultima_factura
-      not_from: ["unknown", "unavailable"]
-      not_to: ["unknown", "unavailable"]
+      attribute: invoice_key
   conditions:
     - condition: template
       value_template: >-
         {{ trigger.from_state is not none and trigger.to_state is not none
-           and trigger.from_state.state != trigger.to_state.state
+           and trigger.from_state.attributes.get('invoice_key')
+           and trigger.to_state.attributes.get('invoice_key')
+           and trigger.from_state.attributes.invoice_key != trigger.to_state.attributes.invoice_key
            and trigger.from_state.attributes.get('issued_date_iso')
            and trigger.to_state.attributes.get('issued_date_iso')
            and trigger.to_state.attributes.issued_date_iso > trigger.from_state.attributes.issued_date_iso

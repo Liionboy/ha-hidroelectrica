@@ -75,7 +75,7 @@ ID-urile implicite au forma `sensor.hidroelectrica_<contract>_<sufix>`:
 - `factura_restanta`: restanță calculată după data de scadență și informații despre ultima factură.
 - `index_energie_electrica`, `index_energie_produsa` (unde există), `citire_permisa` (unde se aplică) și arhivele existente.
 - `ultima_sincronizare`: ultimul poll cu cel puțin o secțiune validă; `poll_ok` și `stale_sections` arată dacă există date vechi sau lipsă.
-- `ultima_factura`: cheie stabilă în cazul în care portalul oferă un ID de factură, cu atribute pentru sumă și data emiterii.
+- `ultima_factura`: suma ultimei facturi în RON, cu data emiterii și cheia internă `invoice_key` în atribute. Dacă ai copiat exemplul vechi de automatizare pentru factură nouă, actualizează-l să urmărească atributul `invoice_key`, nu suma; două facturi pot avea aceeași valoare.
 - `scadenta_plata`: data de scadență când soldul este pozitiv.
 
 Vezi [exemplele de automatizări](examples/automations.yaml). Sunt **opționale**: importă doar ce dorești, înlocuiește entitățile și serviciul de notificare, apoi salvează. La configurația implicită, alerta de scadență cere un poll în ultima oră; ajustează limita dacă mărești intervalul. Exemplul pentru factură nouă notifică numai la o dată de emitere strict mai nouă, nu la instalare, revenirea din indisponibilitate sau pentru două facturi cu aceeași dată. Exemplul de autocitire notifică doar la tranziția confirmată de la închis la deschis.

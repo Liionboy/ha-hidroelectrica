@@ -814,6 +814,10 @@ class SyncStatusSensor(HidroelectricaEntity):
 
 class LatestInvoiceSensor(HidroelectricaEntity):
     _attr_name = "Ultima factură"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "RON"
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:receipt-text-outline"
 
     def __init__(self, coordinator, config_entry):
         super().__init__(coordinator, config_entry)
@@ -822,20 +826,21 @@ class LatestInvoiceSensor(HidroelectricaEntity):
 
     @property
     def native_value(self):
-        invoice = _latest_invoice(self.coordinator.data)
-        if not invoice:
-            return None
-        identity = invoice.get("invoiceId") or invoice.get("exbel") or [
-            invoice.get(key) for key in ("invoiceDate", "amount", "invoiceType")
-        ]
-        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
+        invoice = _latest_invoice(self.coordinator.data) or {}
+        amount = _amount(invoice.get("amount"))
+        return float(amount) if amount is not None else None
 
     @property
     def extra_state_attributes(self):
         invoice = _latest_invoice(self.coordinator.data) or {}
+        identity = invoice.get("invoiceId") or invoice.get("exbel") or [
+            invoice.get(key) for key in ("invoiceDate", "amount", "invoiceType")
+        ]
+        invoice_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20] if invoice else None
         amount = _amount(invoice.get("amount"))
         issued = _parse_date_dmy(invoice.get("invoiceDate"))
         return {"amount_ron": float(amount) if amount is not None else None,
+                "invoice_key": invoice_key,
                 "issued_date": invoice.get("invoiceDate"),
                 "issued_date_iso": issued.date().isoformat() if issued else None,
                 "invoice_type": invoice.get("invoiceType"),

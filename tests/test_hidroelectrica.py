@@ -60,7 +60,7 @@ stub = {
     "homeassistant.components": module("homeassistant.components", __path__=[]),
     "homeassistant.components.sensor": module(
         "homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),
-        SensorDeviceClass=types.SimpleNamespace(TIMESTAMP="timestamp", DATE="date"),
+        SensorDeviceClass=types.SimpleNamespace(TIMESTAMP="timestamp", DATE="date", MONETARY="monetary"),
     ),
     "homeassistant.config_entries": module("homeassistant.config_entries", ConfigEntry=object),
     "homeassistant.const": module(
@@ -138,13 +138,32 @@ class FinancialTests(unittest.TestCase):
         latest = {"invoiceDate": "08/12/2026", "invoiceId": "private-ref", "amount": "60,20"}
         older = {"invoiceDate": "01/12/2026", "invoiceId": "older"}
         self.co.data["billing_history"] = invoice_payload([latest, {"invoiceDate": "?"}, older])
-        previous = item.native_value
+        previous = item.extra_state_attributes["invoice_key"]
         self.co.data["billing_history"] = invoice_payload([older, latest])
-        self.assertEqual(previous, item.native_value)
-        self.assertNotEqual(item.native_value, "private-ref")
+        self.assertEqual(previous, item.extra_state_attributes["invoice_key"])
+        self.assertNotEqual(previous, "private-ref")
+        self.assertEqual(item.native_value, 60.20)
+        self.assertEqual(item._attr_native_unit_of_measurement, "RON")
+        self.assertEqual(item._attr_icon, "mdi:receipt-text-outline")
         self.assertEqual(item.extra_state_attributes["amount_ron"], 60.20)
         self.co.section_is_fresh = lambda _: False
         self.assertFalse(item.extra_state_attributes["data_fresh"])
+
+    def test_latest_invoice_negative_zero_and_equal_amounts(self):
+        item = sensor.LatestInvoiceSensor(self.co, None)
+        def invoice(value, identity):
+            return invoice_payload([{"invoiceDate": "08/12/2026", "invoiceId": identity, "amount": value}])
+        self.assertIsNone(item.native_value)
+        self.co.data["billing_history"] = invoice("-172,87", "first")
+        self.assertEqual(item.native_value, -172.87)
+        first = item.extra_state_attributes["invoice_key"]
+        self.co.data["billing_history"] = invoice("-172,87", "second")
+        self.assertEqual(item.native_value, -172.87)
+        self.assertNotEqual(item.extra_state_attributes["invoice_key"], first)
+        self.co.data["billing_history"] = invoice(0, "third")
+        self.assertEqual(item.native_value, 0)
+        self.co.data["billing_history"] = invoice("", "fourth")
+        self.assertIsNone(item.native_value)
 
     def test_import_never_uses_export_register(self):
         self.co.data["meter_read_history"] = result(Data=[
