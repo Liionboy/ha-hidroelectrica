@@ -1,6 +1,6 @@
 {
   "domain": "hidroelectrica",
-  "name": "Hidroelectrica Rom\u00e2nia (iHidro)",
+  "name": "Hidroelectrica România (iHidro)",
   "documentation": "https://github.com/Liionboy/ha-hidroelectrica",
   "requirements": [],
   "codeowners": [
@@ -8,6 +8,6 @@
   ],
   "config_flow": true,
   "iot_class": "cloud_polling",
-  "version": "1.9.5",
+  "version": "1.9.6",
   "issue_tracker": "https://github.com/Liionboy/ha-hidroelectrica/issues"
 }
